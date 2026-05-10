@@ -14,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from middleware.security import AuthMiddleware, SecurityHeadersMiddleware
-from services.audit import audit_log
+from services.audit import audit_log, start_audit_writer, stop_audit_writer, load_last_chain_hash
 from services.memory import load_memory, memory_store_writable, verify_memory_integrity
 from services.metrics import increment_error, render_metrics
 from services.tracing import configure_tracing
@@ -31,6 +31,12 @@ async def lifespan(app: FastAPI):
 
     init_default_users()
 
+    # Load audit chain state from disk
+    load_last_chain_hash()
+    
+    # Start async audit writer
+    start_audit_writer()
+
     # Migrate plaintext history to encrypted format if needed
     try:
         migrated = migrate_to_encrypted()
@@ -41,6 +47,9 @@ async def lifespan(app: FastAPI):
 
     logger.info("Security system initialized")
     yield
+
+    # Shutdown: stop background tasks
+    stop_audit_writer()
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)

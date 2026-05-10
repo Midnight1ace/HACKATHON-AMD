@@ -2,9 +2,12 @@ import hashlib
 import hmac
 import json
 import os
+import time
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
+import threading
 
 from core.config import settings
 from services.encryption import decrypt, encrypt
@@ -18,8 +21,15 @@ MEMORY_DIR.mkdir(parents=True, exist_ok=True)
 MEMORY_FILE = MEMORY_DIR / "history.json"
 CHECKSUM_FILE = MEMORY_DIR / "history.json.sha256"
 ENVELOPE_FILE = MEMORY_DIR / "history.json.enc"
-SIGNATURE_FILE = MEMORY_DIR / "history.sig"  # Digital signature file
+SIGNATURE_FILE = MEMORY_DIR / "history.sig"
 INTEGRITY_SECRET = os.getenv("MEMORY_INTEGRITY_SECRET", "change-me-securely")
+
+# In-memory cache
+_memory_cache: Dict[str, Any] = None
+_cache_last_load: float = 0
+_cache_ttl: float = 5.0
+_cache_lock = threading.RLock()
+_memory_update_lock = asyncio.Lock()  # For atomic load-modify-save cycles
 
 
 def _get_envelope_path() -> Path:
@@ -36,11 +46,56 @@ def _get_signature_path() -> Path:
     return SIGNATURE_FILE
 
 
+def _is_cache_valid() -> bool:
+    """Check if cache is still valid"""
+    with _cache_lock:
+        if _memory_cache is None:
+            return False
+        if time.time() - _cache_last_load < _cache_ttl:
+            return True
+        # Also check if file hasn't been modified externally
+        try:
+            if MEMORY_FILE.exists():
+                mtime = MEMORY_FILE.stat().st_mtime
+                return mtime <= _cache_last_load
+        except Exception:
+            pass
+        return False
+
+
 def load_memory() -> Dict[str, Any]:
     """
-    Load memory data from encrypted storage.
+    Load memory data from encrypted storage with in-memory caching.
     Falls back to plaintext if encrypted file doesn't exist (migration).
+
+    Uses 5-second cache to avoid excessive disk I/O.
     """
+    global _memory_cache, _cache_last_load
+
+    # Return cached version if still valid
+    with _cache_lock:
+        if _is_cache_valid():
+            return _memory_cache.copy()  # Return copy to prevent mutations
+
+    # Need to reload from disk
+    data = _load_memory_from_disk()
+
+    # Update cache
+    with _cache_lock:
+        _memory_cache = data.copy()
+        _cache_last_load = time.time()
+
+    return data.copy()
+
+
+async def load_memory_async() -> Dict[str, Any]:
+    """Async version of load_memory for use in async contexts"""
+    # For now, just call sync version; could use asyncio.to_thread for true async
+    return load_memory()
+
+
+def _load_memory_from_disk() -> Dict[str, Any]:
+    """Actual disk loading logic (sync)"""
     # Try encrypted file first
     envelope_file = _get_envelope_path()
     if envelope_file.exists():
@@ -73,6 +128,9 @@ def save_memory(data: Dict[str, Any]) -> None:
     """
     Encrypt and save memory data to disk with integrity protection.
     Uses envelope encryption with HMAC signature for tamper detection.
+    
+    This function is synchronous but should be called from async contexts
+    via asyncio.to_thread or scheduled as a background task.
     """
     try:
         # Serialize data
@@ -105,6 +163,12 @@ def save_memory(data: Dict[str, Any]) -> None:
         # Atomic replace
         temp_file.replace(envelope_file)
 
+        # Update cache atomically
+        with _cache_lock:
+            global _memory_cache, _cache_last_load
+            _memory_cache = data.copy()
+            _cache_last_load = time.time()
+
         logger.debug(f"Memory saved: {len(data['history'])} history entries (signed)")
 
     except Exception as e:
@@ -112,10 +176,25 @@ def save_memory(data: Dict[str, Any]) -> None:
         raise
 
 
+async def save_memory_async(data: Dict[str, Any]) -> None:
+    """
+    Async version of save_memory that runs the blocking write in a thread pool.
+    """
+    try:
+        await asyncio.to_thread(save_memory, data)
+    except asyncio.CancelledError:
+        # Task was cancelled; log and exit silently
+        logger.debug("Memory save task cancelled")
+    except Exception as e:
+        logger.error(f"Failed to save memory asynchronously: {e}")
+
+
 def verify_memory_integrity() -> bool:
     """
     Verify integrity of memory file using signature.
     Returns True if signature is valid.
+    
+    Note: This forces a disk read to verify, bypassing cache.
     """
     try:
         envelope_file = _get_envelope_path()
@@ -138,9 +217,11 @@ def verify_memory_integrity() -> bool:
                 logger.error("Memory signature verification FAILED - possible tampering")
                 return False
 
+            # Decrypt and verify structure
             envelope = json.loads(envelope_bytes)
             decrypt(envelope)
 
+        # Check structure using latest loaded data (from cache if fresh)
         memory = load_memory()
         required_keys = {"total_scans", "common_issues", "history"}
         if not required_keys.issubset(memory.keys()):
@@ -158,35 +239,41 @@ def verify_memory_integrity() -> bool:
         return False
 
 
-def update_memory(reviewer_output: list, security_output: list, language: str, user_id: str = "anonymous") -> None:
+async def update_memory(reviewer_output: list, security_output: list, language: str, user_id: str = "anonymous") -> None:
     """
-    Update memory with new analysis results.
+    Update memory with new analysis results atomically.
     Tracks statistics and maintains audit trail.
+    
+    Uses in-memory cache with asynchronous disk writes to avoid blocking.
+    Protected by asyncio lock to prevent race conditions on concurrent requests.
     """
-    memory = load_memory()
+    async with _memory_update_lock:
+        # Load from cache (fast, no disk I/O)
+        memory = load_memory()
 
-    memory["total_scans"] += 1
+        memory["total_scans"] += 1
 
-    # Track all issues (both reviewer and security findings)
-    all_outputs = reviewer_output + security_output
-    for item in all_outputs:
-        issue = item.get("issue", "Unknown issue")
-        memory["common_issues"][issue] = memory["common_issues"].get(issue, 0) + 1
+        # Track all issues (both reviewer and security findings)
+        all_outputs = reviewer_output + security_output
+        for item in all_outputs:
+            issue = item.get("issue", "Unknown issue")
+            memory["common_issues"][issue] = memory["common_issues"].get(issue, 0) + 1
 
-    # Add to history with user tracking
-    memory["history"].append({
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "language": language,
-        "user_id": user_id,
-        "review_issues": len(reviewer_output),
-        "security_issues": len(security_output),
-        "issue_total": len(all_outputs),
-    })
+        # Add to history with user tracking
+        memory["history"].append({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "language": language,
+            "user_id": user_id,
+            "review_issues": len(reviewer_output),
+            "security_issues": len(security_output),
+            "issue_total": len(all_outputs),
+        })
 
-    # Keep only last 500 entries (increase from 50 for better history)
-    memory["history"] = memory["history"][-500:]
+        # Keep only last 500 entries
+        memory["history"] = memory["history"][-500:]
 
-    save_memory(memory)
+        # Schedule async save (non-blocking)
+        await save_memory_async(memory)
 
 
 def get_insights() -> Dict[str, Any]:
@@ -237,7 +324,10 @@ def clear_history(keep_recent: int = 0) -> int:
     else:
         memory["history"] = []
 
+    # Save immediately (not async for this operation)
     save_memory(memory)
+    # Cache invalidated by save_memory
+    
     removed = original_count - len(memory["history"])
     logger.info(f"Cleared {removed} history entries")
     return removed
@@ -261,7 +351,8 @@ def backup_memory() -> Path | None:
         backup_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         backup_path = backup_dir / f"history-{timestamp}.json"
-        payload = json.dumps(load_memory(), indent=2, default=str)
+        # Use latest memory (force disk read for backup consistency)
+        payload = json.dumps(_load_memory_from_disk(), indent=2, default=str)
         backup_path.write_text(payload, encoding="utf-8")
 
         checksum = hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -271,6 +362,14 @@ def backup_memory() -> Path | None:
     except Exception as e:
         logger.error(f"Memory backup failed: {e}")
         return None
+
+
+def invalidate_cache() -> None:
+    """Invalidate the in-memory cache (forces reload from disk on next access)"""
+    global _memory_cache, _cache_last_load
+    with _cache_lock:
+        _memory_cache = None
+        _cache_last_load = 0
 
 
 # ============== Migration Utilities ==============

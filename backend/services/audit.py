@@ -6,6 +6,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
+import asyncio
+import threading
+from collections import deque
 
 from core.config import settings
 from core.context import get_correlation_id
@@ -14,18 +17,102 @@ from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-
 # ============== Configuration ==============
 
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
 _configured_audit_dir = Path(settings.audit_log_dir)
 AUDIT_DIR = _configured_audit_dir if _configured_audit_dir.is_absolute() else _BACKEND_DIR / _configured_audit_dir
 AUDIT_FILE = AUDIT_DIR / "audit.jsonl"
-AUDIT_HASH_FILE = AUDIT_DIR / "audit.hashes"  # For integrity chain
+AUDIT_HASH_FILE = AUDIT_DIR / "audit.hashes"
 INTEGRITY_SECRET = os.getenv("AUDIT_INTEGRITY_SECRET", "change-me-in-production")
+
+# Async audit batching
+_audit_queue: deque = deque()
+_audit_lock = threading.Lock()
+_audit_writer_task: asyncio.Task | None = None
+_audit_writer_stop = asyncio.Event()
+_batch_size = 50  # Write up to 50 entries at once
+_batch_timeout = 0.1  # Or 100ms
+_last_chain_hash: str = ""  # In-memory last chain hash to avoid file reads
 
 
 # ============== Immutable Audit Logger ==============
+
+# ============== Async Batched Writer ==============
+
+async def _audit_writer_loop() -> None:
+    """Background task that batches and writes audit entries"""
+    logger.info("Audit writer background task started")
+    while not _audit_writer_stop.is_set():
+        try:
+            await asyncio.sleep(_batch_timeout)
+            
+            entries_to_write = []
+            with _audit_lock:
+                if _audit_queue:
+                    # Take all available entries (up to batch_size)
+                    batch_count = min(len(_audit_queue), _batch_size)
+                    entries_to_write = [_audit_queue.popleft() for _ in range(batch_count)]
+            
+            if entries_to_write:
+                _write_entries_batch(entries_to_write)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"Audit writer error: {e}")
+    
+    # Final flush on shutdown
+    try:
+        final_entries = []
+        with _audit_lock:
+            final_entries = list(_audit_queue)
+            _audit_queue.clear()
+        if final_entries:
+            _write_entries_batch(final_entries)
+    except Exception as e:
+        logger.error(f"Error during audit writer shutdown flush: {e}")
+    
+    logger.info("Audit writer background task stopped")
+
+
+def _write_entries_batch(entries: list) -> None:
+    """Write a batch of audit entries to disk atomically"""
+    try:
+        AUDIT_DIR.mkdir(parents=True, exist_ok=True)
+        
+        # Batch write main audit log
+        with AUDIT_FILE.open("a", encoding="utf-8") as f:
+            for entry in entries:
+                entry_json = json.dumps(entry, separators=(",", ":"), default=str)
+                f.write(entry_json + "\n")
+        
+        # Batch compute and write integrity chain hashes
+        # This avoids opening the chain file multiple times
+        chain_hashes = []
+        prev_hash = _last_chain_hash
+        for entry in entries:
+            entry_hash = hashlib.sha256(json.dumps(entry, separators=(",", ":"), default=str).encode()).hexdigest()
+            chain_input = f"{prev_hash}:{entry_hash}"
+            chain_hash = hmac.new(
+                INTEGRITY_SECRET.encode(),
+                chain_input.encode(),
+                hashlib.sha256
+            ).hexdigest()
+            chain_hashes.append(chain_hash)
+            prev_hash = chain_hash
+        
+        # Write all chain hashes at once
+        if chain_hashes:
+            with AUDIT_HASH_FILE.open("a") as f:
+                for ch in chain_hashes:
+                    f.write(f"{ch}\n")
+            # Update in-memory last hash
+            _last_chain_hash = chain_hashes[-1]
+        
+        logger.debug(f"Wrote {len(entries)} audit entries with integrity chain")
+    except Exception as e:
+        logger.error(f"Failed to write audit batch: {e}")
+
 
 def audit_log(
     *,
@@ -38,13 +125,11 @@ def audit_log(
     user_id: Optional[str] = None,
 ) -> None:
     """
-    Write an immutable audit log entry.
+    Queue an audit log entry for asynchronous writing.
 
-    security: This function is designed to never fail, even if storage is full.
-    Log entries are appended atomically and hashed for integrity verification.
+    Security: This function is designed to never fail, even if storage is full.
+    Log entries are queued and written atomically in batches.
     """
-    AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-
     client_host = request.client.host if request and request.client else None
     user_agent = request.headers.get("user-agent") if request else None
 
@@ -65,25 +150,13 @@ def audit_log(
     }
 
     try:
-        # 1. Serialize entry
-        entry_json = json.dumps(entry, separators=(",", ":"), default=str)
-        entry_hash = hashlib.sha256(entry_json.encode()).hexdigest()
-
-        # 2. Write entry atomically
-        with AUDIT_FILE.open("a", encoding="utf-8") as f:
-            f.write(entry_json + "\n")
-
-        # 3. Update integrity chain (HMAC for tamper detection)
-        update_integrity_chain(entry_hash)
-
-        logger.debug(
-            "Audit logged: action=%s, outcome=%s, actor=%s",
-            action, outcome, user_id or "system"
-        )
-
+        with _audit_lock:
+            _audit_queue.append(entry)
+            # Queue will be processed by background writer within 100ms
+            # No need to manually trigger; writer loop checks regularly
     except Exception as e:
         # Audit logging should never break the application
-        logger.error(f"Failed to write audit log: {e}")
+        logger.error(f"Failed to queue audit entry: {e}")
 
 
 # ============== Integrity Verification ==============
@@ -92,16 +165,14 @@ def update_integrity_chain(entry_hash: str) -> None:
     """
     Update integrity chain by appending hash to chain file.
     Uses HMAC for tamper detection (requires secret key).
+    
+    Maintains in-memory last hash to avoid file reads during batch writes.
     """
+    global _last_chain_hash
     try:
-        # Get previous hash
-        prev_hash = ""
-        if AUDIT_HASH_FILE.exists():
-            with AUDIT_HASH_FILE.open("r") as f:
-                lines = f.readlines()
-                if lines:
-                    prev_hash = lines[-1].strip()  # Last line is previous hash
-
+        # Use in-memory previous hash
+        prev_hash = _last_chain_hash
+        
         # Compute chain hash: HMAC(prev_hash + new_hash)
         chain_input = f"{prev_hash}:{entry_hash}"
         chain_hash = hmac.new(
@@ -113,9 +184,48 @@ def update_integrity_chain(entry_hash: str) -> None:
         # Append to chain file
         with AUDIT_HASH_FILE.open("a") as f:
             f.write(f"{chain_hash}\n")
+        
+        # Update in-memory last hash
+        _last_chain_hash = chain_hash
 
     except Exception as e:
         logger.warning(f"Failed to update integrity chain: {e}")
+
+
+def load_last_chain_hash() -> None:
+    """Load the last chain hash from disk on startup"""
+    global _last_chain_hash
+    try:
+        if AUDIT_HASH_FILE.exists():
+            with AUDIT_HASH_FILE.open("r") as f:
+                lines = f.readlines()
+                if lines:
+                    _last_chain_hash = lines[-1].strip()
+    except Exception:
+        pass
+
+
+# ============== Writer Task Management ==============
+
+def start_audit_writer() -> None:
+    """Start the background audit writer task (call once at app startup)"""
+    global _audit_writer_task
+    if _audit_writer_task is None or _audit_writer_task.done():
+        _audit_writer_task = asyncio.create_task(_audit_writer_loop())
+
+
+def stop_audit_writer() -> None:
+    """Stop the background audit writer task (call at app shutdown)"""
+    global _audit_writer_task
+    if _audit_writer_task and not _audit_writer_task.done():
+        _audit_writer_stop.set()
+        # Wait for task to finish with timeout
+        try:
+            asyncio.wait_for(_audit_writer_task, timeout=5.0)
+        except Exception:
+            pass
+        _audit_writer_task = None
+        _audit_writer_stop.clear()
 
 
 def verify_integrity(backtrack: int = 100) -> bool:

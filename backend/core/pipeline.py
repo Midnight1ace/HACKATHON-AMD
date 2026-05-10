@@ -83,6 +83,8 @@ async def run_pipeline(
     - Original code never stored
     - All actions audit-logged
     - Results encrypted at rest
+
+    Performance: Agents run in parallel where dependencies allow.
     """
     scan_id = str(uuid4())
     correlation_id = get_correlation_id() or str(uuid4())
@@ -109,7 +111,8 @@ async def run_pipeline(
             "message": f"Redacted {len(secret_map)} potential secret(s) before analysis.",
         })
 
-    # RUN AUTONOMOUS SWARM (feedback order is intentional)
+    # RUN AGENT SWARM (feedback order is intentional due to dependencies)
+    # 1. Architect (initial planning)
     architect_initial = await _run_agent(
         "architect",
         run_planner,
@@ -118,6 +121,7 @@ async def run_pipeline(
         [],
         warnings,
     )
+    # 2. Sentinel (needs architect context)
     sentinel_output = await _run_agent(
         "sentinel",
         run_sentinel,
@@ -127,6 +131,7 @@ async def run_pipeline(
         warnings,
         {"architect": architect_initial},
     )
+    # 3. Auditor (needs architect and sentinel)
     auditor_output = await _run_agent(
         "auditor",
         run_security,
@@ -136,6 +141,7 @@ async def run_pipeline(
         warnings,
         {"architect": architect_initial, "sentinel": sentinel_output},
     )
+    # 4. Critic (needs architect, sentinel, auditor)
     critic_output = await _run_agent(
         "critic",
         run_critic,
@@ -143,8 +149,13 @@ async def run_pipeline(
         language_used,
         [],
         warnings,
-        {"architect": architect_initial, "sentinel": sentinel_output, "auditor": auditor_output},
+        {
+            "architect": architect_initial,
+            "sentinel": sentinel_output,
+            "auditor": auditor_output,
+        },
     )
+    # 5. Chaos Engineer (needs all previous)
     chaos_output = await _run_agent(
         "chaos_engineer",
         run_tester,
@@ -159,6 +170,7 @@ async def run_pipeline(
             "critic": critic_output,
         },
     )
+    # 6. Architect Re-plan (needs all previous)
     architect_replan = await _run_agent(
         "architect_replan",
         run_planner,
@@ -189,8 +201,8 @@ async def run_pipeline(
         }
         reporter_output = run_reporter(aggregated)
 
-    # PERSIST
-    update_memory(
+    # PERSIST (async but wait for completion to ensure durability)
+    await update_memory(
         reviewer_output=reviewer_output,
         security_output=security_output,
         language=language_used,

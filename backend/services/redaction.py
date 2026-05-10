@@ -10,15 +10,25 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Pattern, Tuple
 
-from presidio_analyzer import AnalyzerEngine
-from presidio_analyzer.predefined_recognizers import (
-    EmailRecognizer,
-    PhoneRecognizer,
-)
-from presidio_anonymizer import AnonymizerEngine
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Lazy imports for presidio (heavy dependency ~150MB)
+_presidio_available = True
+try:
+    from presidio_analyzer import AnalyzerEngine
+    from presidio_analyzer.predefined_recognizers import (
+        EmailRecognizer,
+        PhoneRecognizer,
+    )
+    from presidio_anonymizer import AnonymizerEngine
+except ImportError:
+    _presidio_available = False
+    AnalyzerEngine = None  # type: ignore
+    AnonymizerEngine = None  # type: ignore
+    EmailRecognizer = None  # type: ignore
+    PhoneRecognizer = None  # type: ignore
 
 
 # ============== Secret Categories ==============
@@ -99,14 +109,18 @@ HARDCODED_CRED_PATTERNS = [
 
 # ============== PII Recognizers ==============
 
-class CustomEmailRecognizer(EmailRecognizer):
-    """Custom email recognizer with higher confidence threshold"""
-    pass
+if _presidio_available:
+    class CustomEmailRecognizer(EmailRecognizer):
+        """Custom email recognizer with higher confidence threshold"""
+        pass
 
 
-class CustomPhoneRecognizer(PhoneRecognizer):
-    """Custom phone recognizer"""
-    pass
+    class CustomPhoneRecognizer(PhoneRecognizer):
+        """Custom phone recognizer"""
+        pass
+else:
+    CustomEmailRecognizer = None  # type: ignore
+    CustomPhoneRecognizer = None  # type: ignore
 
 
 # ============== Redaction Service ==============
@@ -124,22 +138,29 @@ class SecretRedactor:
         enable_custom_patterns: bool = True,
         enable_pii_detection: bool = False  # PII less common in code
     ):
-        self.use_presidio = use_presidio
+        self.use_presidio = use_presidio and _presidio_available
         self.enable_custom_patterns = enable_custom_patterns
-        self.enable_pii_detection = enable_pii_detection
+        self.enable_pii_detection = enable_pii_detection and _presidio_available
 
-        # Initialize Presidio
-        if use_presidio:
-            self.analyzer = AnalyzerEngine()
-            self.anonymizer = AnonymizerEngine()
-
-            # Add custom recognizers
-            self.analyzer.registry.add_recognizer(CustomEmailRecognizer())
-            self.analyzer.registry.add_recognizer(CustomPhoneRecognizer())
-            # Add more custom recognizers as needed
+        # Initialize Presidio lazily (only when needed)
+        self.analyzer = None
+        self.anonymizer = None
 
         # Storage for redaction mapping (encrypted in production)
         self._redaction_map: Dict[str, Dict[str, str]] = {}
+
+    def _ensure_presidio_initialized(self):
+        """Lazy initialize Presidio components on first use"""
+        if not self.use_presidio:
+            return
+        if self.analyzer is None and _presidio_available:
+            self.analyzer = AnalyzerEngine()  # type: ignore
+            self.anonymizer = AnonymizerEngine()  # type: ignore
+            # Add custom recognizers conditionally
+            if CustomEmailRecognizer is not None:
+                self.analyzer.registry.add_recognizer(CustomEmailRecognizer())  # type: ignore
+            if CustomPhoneRecognizer is not None:
+                self.analyzer.registry.add_recognizer(CustomPhoneRecognizer())  # type: ignore
 
     def detect_secrets(
         self,
@@ -210,6 +231,10 @@ class SecretRedactor:
     def _detect_with_presidio(self, text: str) -> List[SecretDetection]:
         """Detect PII using Presidio"""
         detections = []
+        self._ensure_presidio_initialized()
+
+        if self.analyzer is None:
+            return detections
 
         try:
             analyzer_results = self.analyzer.analyze(

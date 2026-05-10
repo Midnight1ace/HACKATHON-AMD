@@ -1,0 +1,16 @@
+{
+  "admin_legacy": {
+    "username": "admin_legacy",
+    "email": "admin@asystqa.com",
+    "hashed_password": "$2b$12$Dnb1dkXyU45zmXcFGtro4e23.1YYeoEOc//TI8.gGyamDkK4kNjSS",
+    "user_id": "748387b7-3b06-4b79-94b2-3a6fb3b6bfc3",
+    "roles": [
+      "admin"
+    ],
+    "mfa_enabled": false,
+    "mfa_secret": null,
+    "is_active": true,
+    "created_at": "2026-05-10T16:12:04.012926+00:00",
+    "last_login": null
+  }
+}

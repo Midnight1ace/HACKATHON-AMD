@@ -8,7 +8,7 @@ import AboutPage from "./components/AboutPage";
 import Dashboard from "./components/Dashboard";
 
 const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
+   import.meta.env.VITE_API_BASE_URL ?? "/api/v1";
 
 const USERS_STORAGE_KEY = "asystqa.users";
 const AUTH_STORAGE_KEY = "asystqa.authUser";

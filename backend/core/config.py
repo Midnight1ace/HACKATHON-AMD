@@ -134,9 +134,9 @@ class Settings:
     )
 
     # Pipeline settings
-    pipeline_timeout_seconds: int = int(os.getenv("PIPELINE_TIMEOUT", "30"))
-    agent_retry_attempts: int = int(os.getenv("AGENT_RETRY_ATTEMPTS", "2"))
-    agent_timeout_seconds: float = float(os.getenv("AGENT_TIMEOUT_SECONDS", "10"))
+    pipeline_timeout_seconds: int = int(os.getenv("PIPELINE_TIMEOUT", "15"))
+    agent_retry_attempts: int = int(os.getenv("AGENT_RETRY_ATTEMPTS", "1"))
+    agent_timeout_seconds: float = float(os.getenv("AGENT_TIMEOUT_SECONDS", "5"))
     circuit_breaker_failure_threshold: int = int(os.getenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "3"))
     circuit_breaker_reset_seconds: int = int(os.getenv("CIRCUIT_BREAKER_RESET_SECONDS", "30"))
 

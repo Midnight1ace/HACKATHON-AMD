@@ -40,7 +40,7 @@ from core.telemetry import get_telemetry_manager
 from core.events import EventType, emit_event
 from core.tools import Tool, SimpleTool, ToolContext, ToolResult, ToolPermission
 from core.strategies import DecisionStrategy, RuleBasedStrategy, DecisionRule
-import numpy as np
+import numpy as np  # Required by sentinel analysis engine
 
 logger = logging.getLogger(__name__)
 
